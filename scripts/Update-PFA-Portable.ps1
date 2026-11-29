@@ -174,14 +174,15 @@ function Wait-PFAApplicationExit {
     $windowIsVisible = $false
     if ($windowHandle -ne [IntPtr]::Zero) {
         if (-not ("PFAUpdaterNativeWindow" -as [type])) {
-            Add-Type -TypeDefinition @"
+            $nativeWindowSource = @'
 using System;
 using System.Runtime.InteropServices;
 public static class PFAUpdaterNativeWindow {
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 }
-"@ -ErrorAction Stop
+'@
+            Add-Type -TypeDefinition $nativeWindowSource -ErrorAction Stop
         }
         $windowIsVisible = [PFAUpdaterNativeWindow]::IsWindowVisible($windowHandle)
     }

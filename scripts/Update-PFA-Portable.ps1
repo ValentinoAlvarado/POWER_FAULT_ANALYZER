@@ -55,6 +55,7 @@ Write-PFAUpdaterDiagnostic -Message 'stage=starting'
 function Set-PFAUpdaterStatus {
     param([string]$State, [string]$Detail = '')
     if ([string]::IsNullOrWhiteSpace($StatusPath)) {
+        Write-PFAUpdaterDiagnostic -Message "status=$State detail=$Detail"
         return
     }
     $normalizedDetail = ($Detail -replace '[\r\n]+', ' ').Trim()
@@ -169,7 +170,22 @@ function Wait-PFAApplicationExit {
 
     $process = Get-Process -Id $ProcessId -ErrorAction Stop
     $process.Refresh()
-    if ($process.MainWindowHandle -ne 0) {
+    $windowHandle = [IntPtr]$process.MainWindowHandle
+    $windowIsVisible = $false
+    if ($windowHandle -ne [IntPtr]::Zero) {
+        if (-not ("PFAUpdaterNativeWindow" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PFAUpdaterNativeWindow {
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+"@ -ErrorAction Stop
+        }
+        $windowIsVisible = [PFAUpdaterNativeWindow]::IsWindowVisible($windowHandle)
+    }
+    if ($windowIsVisible) {
         throw "PFA process $ProcessId still has a visible main window. The updater will not terminate an open workbench."
     }
 

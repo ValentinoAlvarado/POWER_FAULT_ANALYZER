@@ -273,8 +273,20 @@ try {
     $successStatusPath = Join-Path $successRoot 'updater.status'
     $ackJob = Start-Job -ScriptBlock {
         param($StatusFile)
-        Start-Sleep -Milliseconds 400
-        [System.IO.File]::WriteAllText($StatusFile, 'accepted')
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            Start-Sleep -Milliseconds 50
+            $state = Get-Content -LiteralPath $StatusFile -TotalCount 1 -ErrorAction SilentlyContinue
+            if ($state -eq 'ready') {
+                [System.IO.File]::WriteAllText(
+                    $StatusFile,
+                    'accepted',
+                    [System.Text.UTF8Encoding]::new($false)
+                )
+                return
+            }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw 'Timed out waiting for updater ready state before acknowledging handoff.'
     } -ArgumentList $successStatusPath
     $restartedProcessId = $null
     try {

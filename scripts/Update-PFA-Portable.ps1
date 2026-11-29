@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ChecksumPath,
     [Parameter(Mandatory = $true)][string]$InstallDirectory,
     [int]$WaitForProcessId = 0,
+    [int]$ProcessExitGraceSeconds = 20,
     [switch]$Restart,
     [string]$CleanupDirectory = '',
     [string]$UserProjectsDirectory = '',
@@ -11,6 +12,45 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Persist bootstrap diagnostics outside the directory that will be replaced.
+$bootstrapLogPath = $null
+try {
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $bootstrapRoot = Join-Path $env:LOCALAPPDATA 'POWER_FAULT_ANALYZER\Logs\Updates'
+    }
+    else {
+        $bootstrapRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'POWER_FAULT_ANALYZER\Logs\Updates'
+    }
+    New-Item -ItemType Directory -Path $bootstrapRoot -Force -ErrorAction Stop | Out-Null
+    $bootstrapLogPath = Join-Path $bootstrapRoot (
+        "updater-bootstrap-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))-$([guid]::NewGuid().ToString('N')).log"
+    )
+    "timestamp_utc=$([DateTime]::UtcNow.ToString('o'))" | Set-Content -LiteralPath $bootstrapLogPath -Encoding UTF8
+    Add-Content -LiteralPath $bootstrapLogPath -Value "updater_pid=$PID"
+    Add-Content -LiteralPath $bootstrapLogPath -Value "install_argument=$InstallDirectory"
+    Add-Content -LiteralPath $bootstrapLogPath -Value "wait_for_process_id=$WaitForProcessId"
+    Add-Content -LiteralPath $bootstrapLogPath -Value "status_path=$StatusPath"
+}
+catch {
+    $bootstrapLogPath = $null
+}
+
+function Write-PFAUpdaterDiagnostic {
+    param([string]$Message)
+    if (-not [string]::IsNullOrWhiteSpace($script:bootstrapLogPath)) {
+        try {
+            Add-Content -LiteralPath $script:bootstrapLogPath -Value (
+                "$([DateTime]::UtcNow.ToString('o')) $Message"
+            ) -ErrorAction Stop
+        }
+        catch {
+            # Diagnostics must never prevent the updater from operating.
+        }
+    }
+}
+
+Write-PFAUpdaterDiagnostic -Message 'stage=starting'
 
 function Set-PFAUpdaterStatus {
     param([string]$State, [string]$Detail = '')
@@ -29,6 +69,7 @@ function Set-PFAUpdaterStatus {
         $content,
         [System.Text.UTF8Encoding]::new($false)
     )
+    Write-PFAUpdaterDiagnostic -Message "status=$State detail=$normalizedDetail"
 }
 
 Set-PFAUpdaterStatus -State 'starting'
@@ -73,6 +114,7 @@ $handoffAccepted = $false
 
 function Write-PFAUpdateLog {
     param([string]$Status, [string]$Detail)
+    Write-PFAUpdaterDiagnostic -Message "transaction_status=$Status detail=$Detail"
     $lines = @(
         "timestamp_utc=$([DateTime]::UtcNow.ToString('o'))"
         "status=$Status"
@@ -90,6 +132,59 @@ function Write-PFAUpdateLog {
     catch {
         Write-Warning "Could not write update log: $($_.Exception.Message)"
     }
+}
+
+function Wait-PFAApplicationExit {
+    param(
+        [int]$ProcessId,
+        [string]$ExpectedExecutable,
+        [int]$GraceSeconds = 20
+    )
+    if ($ProcessId -le 0) {
+        return
+    }
+
+    $grace = [Math]::Max(1, $GraceSeconds)
+    Write-PFAUpdaterDiagnostic -Message "stage=wait_for_legacy_client pid=$ProcessId grace_seconds=$grace"
+    $deadline = [DateTime]::UtcNow.AddSeconds($grace)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if (-not $process) {
+            Write-PFAUpdaterDiagnostic -Message "legacy_client_exited_normally pid=$ProcessId"
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+
+    # Only terminate the exact PFA executable supplied by the desktop client.
+    $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+    if (-not $processInfo) {
+        Write-PFAUpdaterDiagnostic -Message "legacy_client_disappeared_after_grace pid=$ProcessId"
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$processInfo.ExecutablePath) -or
+        $processInfo.ExecutablePath -ine [System.IO.Path]::GetFullPath($ExpectedExecutable)) {
+        throw "Refusing to terminate PID $ProcessId because it is not the expected PFA executable."
+    }
+
+    $process = Get-Process -Id $ProcessId -ErrorAction Stop
+    $process.Refresh()
+    if ($process.MainWindowHandle -ne 0) {
+        throw "PFA process $ProcessId still has a visible main window. The updater will not terminate an open workbench."
+    }
+
+    Write-PFAUpdaterDiagnostic -Message "legacy_client_window_closed_but_process_alive; terminating_pid=$ProcessId"
+    Stop-Process -Id $ProcessId -Force -ErrorAction Stop
+    try {
+        Wait-Process -Id $ProcessId -Timeout 10 -ErrorAction Stop
+    }
+    catch {
+        $remaining = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if ($remaining) {
+            throw "PFA process $ProcessId could not be terminated after its window closed."
+        }
+    }
+    Write-PFAUpdaterDiagnostic -Message "legacy_client_terminated pid=$ProcessId"
 }
 
 function Start-PFAApplication {
@@ -111,6 +206,7 @@ function Start-PFAApplication {
 }
 
 try {
+    Write-PFAUpdaterDiagnostic -Message 'stage=preflight'
     $zip = (Resolve-Path -LiteralPath $ZipPath -ErrorAction Stop).Path
     $checksum = (Resolve-Path -LiteralPath $ChecksumPath -ErrorAction Stop).Path
     $zipName = Split-Path -Leaf $zip
@@ -167,15 +263,7 @@ try {
     }
 
     if ($WaitForProcessId -gt 0) {
-        $applicationProcess = Get-Process -Id $WaitForProcessId -ErrorAction SilentlyContinue
-        if ($applicationProcess) {
-            try {
-                Wait-Process -Id $WaitForProcessId -Timeout 90 -ErrorAction Stop
-            }
-            catch {
-                throw "Timed out waiting for POWER_FAULT_ANALYZER to close (PID $WaitForProcessId)."
-            }
-        }
+        Wait-PFAApplicationExit -ProcessId $WaitForProcessId -ExpectedExecutable $exe -GraceSeconds $ProcessExitGraceSeconds
     }
 
     $running = Get-CimInstance Win32_Process -Filter "Name='POWER_FAULT_ANALYZER.exe'" |
@@ -184,6 +272,7 @@ try {
         throw "Close POWER_FAULT_ANALYZER before updating. Running PID(s): $($running.ProcessId -join ', ')"
     }
     Set-PFAUpdaterStatus -State 'applying'
+    Write-PFAUpdaterDiagnostic -Message 'stage=application_replacement_started'
 
     if (Test-Path -LiteralPath $uninstallRegistryPath) {
         $uninstallMetadata = Get-ItemProperty -LiteralPath $uninstallRegistryPath
@@ -311,6 +400,7 @@ try {
     $restartDetail = 'automatic restart was not requested'
     if ($Restart) {
         Set-PFAUpdaterStatus -State 'restarting'
+        Write-PFAUpdaterDiagnostic -Message "stage=launching_updated_application path=$(Join-Path $install 'POWER_FAULT_ANALYZER.exe')"
         $restartedProcess = Start-PFAApplication -ApplicationPath (Join-Path $install 'POWER_FAULT_ANALYZER.exe') -WorkingDirectory $install
         $restartDetail = "automatic restart confirmed; process_id=$($restartedProcess.Id)"
     }
@@ -330,6 +420,7 @@ try {
 catch {
     $updateError = $_
     $rollbackDetail = 'not required'
+    Write-PFAUpdaterDiagnostic -Message "stage=exception detail=$($updateError.Exception.Message)"
     Set-PFAUpdaterStatus -State 'failed' -Detail $updateError.Exception.Message
     if ($backupMoved -and (Test-Path -LiteralPath $backup -PathType Container)) {
         try {
@@ -363,15 +454,7 @@ catch {
     if ($Restart -and $handoffAccepted -and (Test-Path -LiteralPath (Join-Path $install 'POWER_FAULT_ANALYZER.exe') -PathType Leaf)) {
         try {
             if ($WaitForProcessId -gt 0) {
-                try {
-                    Wait-Process -Id $WaitForProcessId -Timeout 90 -ErrorAction Stop
-                }
-                catch {
-                    $stillRunning = Get-Process -Id $WaitForProcessId -ErrorAction SilentlyContinue
-                    if ($stillRunning) {
-                        throw "Original PFA process $WaitForProcessId is still running; refusing to launch a duplicate instance."
-                    }
-                }
+                Wait-PFAApplicationExit -ProcessId $WaitForProcessId -ExpectedExecutable $exe -GraceSeconds $ProcessExitGraceSeconds
             }
             $restoredProcess = Start-PFAApplication -ApplicationPath (Join-Path $install 'POWER_FAULT_ANALYZER.exe') -WorkingDirectory $install
             $recoveryDetail = "Previous application restored and restarted (PID $($restoredProcess.Id))."

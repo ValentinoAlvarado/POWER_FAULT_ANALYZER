@@ -6,6 +6,7 @@ on:
     branches:
       - "main"
       - "fix/update-handoff-restart-20261128"
+      - "fix/legacy-b2-update-transition-20261128"
       - "fix/reliable-in-app-updates-20261128"
       - "fix/portable-code-automation-worker"
       - "fix/diagram-auto-layout-r19"

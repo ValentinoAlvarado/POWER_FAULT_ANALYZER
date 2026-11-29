@@ -90,6 +90,82 @@ try {
         throw 'Missing handoff acknowledgement did not report a failed updater state.'
     }
 
+    # Legacy v0.1.0b2 launches PowerShell without -StatusPath. If its Qt
+    # window closes but its process lingers, the updater must reap only that exact
+    # hidden PFA process, complete replacement and restart the real frozen app.
+    $legacyRoot = Join-Path $testRoot 'legacy b2 client transition'
+    $legacyInstall = Join-Path $legacyRoot 'application'
+    New-Item -ItemType Directory -Path $legacyRoot | Out-Null
+    New-TestInstall -Directory $legacyInstall -Version 'old-b2-legacy-test'
+    $legacyExe = Join-Path $legacyInstall 'POWER_FAULT_ANALYZER.exe'
+    Copy-Item -LiteralPath $env:ComSpec -Destination $legacyExe -Force
+    $legacyStart = Get-Date
+    $legacyProcess = Start-Process -FilePath $legacyExe -ArgumentList @('/c', 'ping 127.0.0.1 -n 60 > nul') -WindowStyle Hidden -PassThru
+    $legacyProcessId = $legacyProcess.Id
+    $legacyReopenedProcessId = $null
+    try {
+        Start-Sleep -Milliseconds 500
+        $legacyCim = Get-CimInstance Win32_Process -Filter "ProcessId = $legacyProcessId" -ErrorAction Stop
+        if (-not $legacyCim -or $legacyCim.ExecutablePath -ine [System.IO.Path]::GetFullPath($legacyExe)) {
+            throw 'Legacy PFA process fixture did not resolve to the expected installed executable path.'
+        }
+
+        & $updater -ZipPath $zip -ChecksumPath $checksum -InstallDirectory $legacyInstall -WaitForProcessId $legacyProcessId -ProcessExitGraceSeconds 2 -Restart
+
+        $lingeringLegacyProcess = Get-Process -Id $legacyProcessId -ErrorAction SilentlyContinue
+        if ($lingeringLegacyProcess) {
+            throw 'Legacy v0.1.0b2 process remained alive after the updater handoff.'
+        }
+        $legacyNewInfo = Get-Content -LiteralPath (Join-Path $legacyInstall 'BUILD-INFO.json') -Raw | ConvertFrom-Json
+        if ($legacyNewInfo.version -ne '0.1.0b4') {
+            throw "Legacy v0.1.0b2 handoff installed the wrong version: $($legacyNewInfo.version)"
+        }
+
+        $legacyTransactionLog = Get-ChildItem -LiteralPath $legacyRoot -Filter 'application-update-*.log' -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $legacyTransactionLog) {
+            throw 'Legacy v0.1.0b2 handoff did not produce a transaction log.'
+        }
+        $legacyTransactionText = Get-Content -LiteralPath $legacyTransactionLog.FullName -Raw
+        if ($legacyTransactionText -notmatch 'automatic restart confirmed; process_id=(?<processId>\d+)') {
+            throw 'Legacy v0.1.0b2 handoff did not record a successful automatic restart.'
+        }
+        $legacyReopenedProcessId = [int]$Matches.processId
+        $legacyReopenedProcess = Get-Process -Id $legacyReopenedProcessId -ErrorAction Stop
+        if ($legacyReopenedProcess.HasExited) {
+            throw 'Legacy v0.1.0b2 handoff restarted PFA but the process did not remain alive.'
+        }
+
+        $legacyBootstrapRoot = Join-Path $env:LOCALAPPDATA 'POWER_FAULT_ANALYZER\Logs\Updates'
+        $legacyBootstrapLogs = Get-ChildItem -LiteralPath $legacyBootstrapRoot -Filter 'updater-bootstrap-*.log' -File -ErrorAction Stop |
+            Where-Object { $_.LastWriteTime -ge $legacyStart }
+        $legacyBootstrapLog = $null
+        foreach ($candidateLog in $legacyBootstrapLogs) {
+            $candidateText = Get-Content -LiteralPath $candidateLog.FullName -Raw
+            if ($candidateText.Contains("wait_for_process_id=$legacyProcessId")) {
+                $legacyBootstrapLog = $candidateLog
+                $legacyDiagnosticText = $candidateText
+                break
+            }
+        }
+        if (-not $legacyBootstrapLog) {
+            throw 'Legacy v0.1.0b2 handoff did not create a persistent bootstrap diagnostic.'
+        }
+        if (-not $legacyDiagnosticText.Contains("legacy_client_window_closed_but_process_alive; terminating_pid=$legacyProcessId") -or
+            -not $legacyDiagnosticText.Contains("legacy_client_terminated pid=$legacyProcessId")) {
+            throw 'Legacy v0.1.0b2 process cleanup was not recorded in the bootstrap diagnostic.'
+        }
+    }
+    finally {
+        if ($legacyReopenedProcessId) {
+            Stop-Process -Id $legacyReopenedProcessId -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $legacyReopenedProcessId -Timeout 10 -ErrorAction SilentlyContinue
+        }
+        if ($legacyProcessId) {
+            Stop-Process -Id $legacyProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # A checksum mismatch must fail before the existing installation is moved.
     $badRoot = Join-Path $testRoot 'checksum failure'
     $badInstall = Join-Path $badRoot 'application'
@@ -330,6 +406,7 @@ try {
         throw 'Rollback did not restore the original executable.'
     }
 
+    Write-Host 'PASS v0.1.0b2 legacy launcher completed update, restarted PFA and logged process recovery.' -ForegroundColor Green
     Write-Host 'PASS updater rejected checksum mismatch without modifying the installation.' -ForegroundColor Green
     Write-Host 'PASS updater rolled back automatically when the replacement application failed to start.' -ForegroundColor Green
     Write-Host 'PASS updater launched the actual frozen POWER_FAULT_ANALYZER.exe and confirmed the process remained running.' -ForegroundColor Green

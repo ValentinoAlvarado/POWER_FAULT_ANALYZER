@@ -288,9 +288,9 @@ jobs:
               "generated_at": datetime.now(timezone.utc).isoformat(),
               "releases": releases,
           }
-          with open("website/update-manifest.json", "w", encoding="utf-8", newline="\\n") as stream:
+          with open("website/update-manifest.json", "w", encoding="utf-8", newline="\n") as stream:
               json.dump(manifest, stream, ensure_ascii=False, indent=2)
-              stream.write("\\n")
+              stream.write("\n")
           print(
               f"Published metadata for {len(releases)} complete releases; "
               f"latest tagged build: {tag_name}"

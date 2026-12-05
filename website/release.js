@@ -15,9 +15,15 @@
   source.href = repositoryUrl;
   sourceNav.href = repositoryUrl;
   footer.href = repositoryUrl;
-  fetch(`https://api.github.com/repos/${repository}/releases?per_page=30`, { headers: { Accept: 'application/vnd.github+json' } })
-    .then(response => { if (!response.ok) throw new Error(`GitHub Releases request failed (${response.status})`); return response.json(); })
-    .then(releases => {
+  fetch(new URL('update-manifest.json', window.location.href), { cache: 'no-store' })
+    .then(response => {
+      if (!response.ok) throw new Error(`Release manifest request failed (${response.status})`);
+      return response.json();
+    })
+    .then(manifest => {
+      if (manifest.schema_version !== 1 || !Array.isArray(manifest.releases)) {
+        throw new Error('The published release manifest has an unsupported format.');
+      }
       const requiredAssets = [
         'PFA-Setup-x64.exe',
         'PFA-Windows-x64.zip',
@@ -25,7 +31,7 @@
         'Update-PFA-Portable.ps1',
         'BUILD-INFO.json'
       ];
-      const release = releases.find(item =>
+      const release = manifest.releases.find(item =>
         !item.draft &&
         requiredAssets.every(name => (item.assets || []).some(asset => asset.name === name))
       );

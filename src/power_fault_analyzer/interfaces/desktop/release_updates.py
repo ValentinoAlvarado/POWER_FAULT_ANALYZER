@@ -15,13 +15,18 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from packaging.version import InvalidVersion, Version
 
 DEFAULT_REPOSITORY = "ValentinoAlvarado/POWER_FAULT_ANALYZER"
+DEFAULT_RELEASE_MANIFEST_URL = (
+    "https://valentinoalvarado.github.io/POWER_FAULT_ANALYZER/update-manifest.json"
+)
 _REQUIRED_ASSETS = (
     "PFA-Windows-x64.zip",
     "SHA256SUMS.txt",
@@ -158,18 +163,54 @@ def _release_from_payload(
     )
 
 
+def _release_items_from_document(payload: object) -> list[dict]:
+    """Extract release records from the static Pages manifest or REST API response."""
+    if isinstance(payload, list):
+        releases = payload
+    elif isinstance(payload, dict) and payload.get("schema_version") == 1:
+        releases = payload.get("releases")
+    else:
+        raise ValueError("The release manifest has an unsupported format.")
+
+    if not isinstance(releases, list) or not releases:
+        raise ValueError("The release manifest contains no published releases.")
+    if not all(isinstance(item, dict) for item in releases):
+        raise ValueError("The release manifest contains an invalid release record.")
+    return releases
+
+
+def _rate_limit_error_message(error: HTTPError) -> str:
+    """Build a useful message for GitHub's unauthenticated REST API quota response."""
+    message = (
+        "The static update manifest is unavailable and GitHub's public API "
+        "rate limit has been exhausted."
+    )
+    headers = error.headers or {}
+    reset_value = headers.get("X-RateLimit-Reset")
+    if reset_value:
+        try:
+            reset_at = datetime.fromtimestamp(int(reset_value), tz=timezone.utc)
+            message += f" The API quota resets at {reset_at:%Y-%m-%d %H:%M:%S} UTC."
+        except (ValueError, OverflowError, OSError):
+            pass
+    message += " Try the update check again after the reset."
+    return message
+
+
 def discover_latest_release(
     current_version: str,
     *,
     repository: str = DEFAULT_REPOSITORY,
     timeout: float = 8.0,
     opener: Callable | None = None,
+    manifest_url: str = DEFAULT_RELEASE_MANIFEST_URL,
 ) -> ReleaseUpdate | None:
     """Return the newest compatible published release when it is newer.
 
-    Prereleases are considered because PFA's published build channel currently
-    uses beta versions. Drafts and incomplete releases are ignored. GitHub Actions
-    workflow artifacts are deliberately excluded: only published Releases count.
+    The static GitHub Pages manifest is the primary metadata source, avoiding the
+    shared 60-request/hour quota for unauthenticated GitHub REST API clients.
+    The REST API remains a fallback for deployments where Pages is not yet available.
+    Prereleases are considered; drafts and incomplete releases are ignored.
     """
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Repository must use owner/name format.")
@@ -178,20 +219,40 @@ def discover_latest_release(
     except InvalidVersion as exc:
         raise ValueError(f"Installed PFA version is invalid: {current_version!r}") from exc
 
-    request = Request(
-        f"https://api.github.com/repos/{repository}/releases?per_page=30",
+    open_url = opener or urlopen
+    manifest_request = Request(
+        manifest_url,
         headers={
-            "Accept": "application/vnd.github+json",
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
             "User-Agent": "POWER-FAULT-ANALYZER-update-check",
         },
     )
-    open_url = opener or urlopen
-    with open_url(request, timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    try:
+        with open_url(manifest_request, timeout=timeout) as response:
+            manifest_payload = json.loads(response.read().decode("utf-8"))
+        release_items = _release_items_from_document(manifest_payload)
+    except (OSError, ValueError, TypeError):
+        api_request = Request(
+            f"https://api.github.com/repos/{repository}/releases?per_page=30",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "POWER-FAULT-ANALYZER-update-check",
+            },
+        )
+        try:
+            with open_url(api_request, timeout=timeout) as response:
+                api_payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code in {403, 429} and "rate limit" in str(exc).lower():
+                raise RuntimeError(_rate_limit_error_message(exc)) from exc
+            raise
+        release_items = _release_items_from_document(api_payload)
 
     candidates = [
         release
-        for item in payload
+        for item in release_items
         if (release := _release_from_payload(item, repository=repository)) is not None
     ]
     if not candidates:

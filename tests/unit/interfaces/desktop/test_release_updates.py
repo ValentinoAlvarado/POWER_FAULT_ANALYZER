@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -335,3 +336,70 @@ def test_download_update_bundle_rejects_empty_or_truncated_asset(tmp_path: Path)
             asset_count=1,
         )
     assert not (tmp_path / "truncated.bin").exists()
+
+
+def test_discover_latest_release_reads_static_pages_manifest():
+    payload = {
+        "schema_version": 1,
+        "repository": "ValentinoAlvarado/POWER_FAULT_ANALYZER",
+        "releases": [_release_payload("v0.1.0b4")],
+    }
+    requests = []
+
+    def opener(request, timeout):
+        requests.append(request)
+        assert timeout == 8.0
+        return _Response(json.dumps(payload).encode("utf-8"))
+
+    release = release_updates.discover_latest_release("0.1.0b3", opener=opener)
+
+    assert release is not None
+    assert release.tag_name == "v0.1.0b4"
+    assert requests[0].full_url == release_updates.DEFAULT_RELEASE_MANIFEST_URL
+    assert requests[0].get_header("Cache-control") == "no-cache"
+
+
+def test_discover_latest_release_falls_back_to_api_when_pages_is_unavailable():
+    manifest_url = "https://updates.example.test/update-manifest.json"
+    payload = [_release_payload("v0.1.0b4")]
+    requests = []
+
+    def opener(request, timeout):
+        requests.append(request)
+        if request.full_url == manifest_url:
+            raise HTTPError(manifest_url, 404, "Not Found", None, io.BytesIO(b""))
+        assert request.full_url.endswith("/releases?per_page=30")
+        return _Response(json.dumps(payload).encode("utf-8"))
+
+    release = release_updates.discover_latest_release(
+        "0.1.0b3",
+        opener=opener,
+        manifest_url=manifest_url,
+    )
+
+    assert release is not None
+    assert release.tag_name == "v0.1.0b4"
+    assert len(requests) == 2
+
+
+def test_discover_latest_release_explains_api_rate_limit_when_pages_is_unavailable():
+    manifest_url = "https://updates.example.test/update-manifest.json"
+
+    def opener(request, timeout):
+        if request.full_url == manifest_url:
+            raise HTTPError(manifest_url, 404, "Not Found", None, io.BytesIO(b""))
+        raise HTTPError(
+            request.full_url,
+            403,
+            "rate limit exceeded",
+            {"X-RateLimit-Reset": "1796486400"},
+            io.BytesIO(b"rate limit exceeded"),
+        )
+
+    with pytest.raises(RuntimeError, match="rate limit has been exhausted"):
+        release_updates.discover_latest_release(
+            "0.1.0b3",
+            opener=opener,
+            manifest_url=manifest_url,
+        )
+

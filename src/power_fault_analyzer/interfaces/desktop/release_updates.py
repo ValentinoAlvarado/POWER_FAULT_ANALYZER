@@ -15,7 +15,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -189,7 +189,7 @@ def _rate_limit_error_message(error: HTTPError) -> str:
     reset_value = headers.get("X-RateLimit-Reset")
     if reset_value:
         try:
-            reset_at = datetime.fromtimestamp(int(reset_value), tz=timezone.utc)
+            reset_at = datetime.fromtimestamp(int(reset_value), tz=UTC)
             message += f" The API quota resets at {reset_at:%Y-%m-%d %H:%M:%S} UTC."
         except (ValueError, OverflowError, OSError):
             pass

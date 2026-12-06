@@ -202,7 +202,35 @@ try {
     } -ArgumentList $successStatusPath
     $restartedProcessId = $null
     try {
-        & $updater -ZipPath $zip -ChecksumPath $checksum -InstallDirectory $successInstall -UserProjectsDirectory $projectDirectory -WaitForProcessId 2147483646 -Restart -StatusPath $successStatusPath
+        # Reproduce the exact legacy b2 launch condition: its updater process starts
+        # with the installation directory as its current working directory. The child
+        # must leave that directory before moving the application folder.
+        $powershell = Join-Path $PSHOME 'powershell.exe'
+        $childArguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-ExecutionPolicy'
+            'Bypass'
+            '-File'
+            ('"{0}"' -f $updater)
+            '-ZipPath'
+            ('"{0}"' -f $zip)
+            '-ChecksumPath'
+            ('"{0}"' -f $checksum)
+            '-InstallDirectory'
+            ('"{0}"' -f $successInstall)
+            '-UserProjectsDirectory'
+            ('"{0}"' -f $projectDirectory)
+            '-WaitForProcessId'
+            '2147483646'
+            '-Restart'
+            '-StatusPath'
+            ('"{0}"' -f $successStatusPath)
+        )
+        $legacyCwdProcess = Start-Process -FilePath $powershell -ArgumentList $childArguments -WorkingDirectory $successInstall -Wait -PassThru
+        if ($legacyCwdProcess.ExitCode -ne 0) {
+            throw "Updater launched from inside the installation directory failed with exit code $($legacyCwdProcess.ExitCode)."
+        }
         Wait-Job -Job $ackJob | Out-Null
         Receive-Job -Job $ackJob -ErrorAction Stop | Out-Null
         Remove-Job -Job $ackJob -Force
@@ -333,6 +361,7 @@ try {
     Write-Host 'PASS updater rejected checksum mismatch without modifying the installation.' -ForegroundColor Green
     Write-Host 'PASS updater rolled back automatically when the replacement application failed to start.' -ForegroundColor Green
     Write-Host 'PASS updater launched the actual frozen POWER_FAULT_ANALYZER.exe and confirmed the process remained running.' -ForegroundColor Green
+    Write-Host 'PASS legacy b2-style PowerShell working directory inside the install folder was released before the in-place directory move.' -ForegroundColor Green
     Write-Host 'PASS updater status handshake rejected missing desktop acknowledgement without modifying the installation.' -ForegroundColor Green
     Write-Host 'PASS updater status handshake reported ready and accepted states before applying the replacement.' -ForegroundColor Green
     Write-Host 'PASS updater promoted the new package and retained the previous application.' -ForegroundColor Green

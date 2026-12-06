@@ -3731,7 +3731,7 @@ Canvas editing shortcuts are scoped to the diagram so text fields and the Code &
         try:
             updater_process = subprocess.Popen(
                 arguments,
-                cwd=str(install_directory),
+                cwd=str(install_directory.parent),
                 stdin=subprocess.DEVNULL,
                 stdout=updater_log,
                 stderr=subprocess.STDOUT,

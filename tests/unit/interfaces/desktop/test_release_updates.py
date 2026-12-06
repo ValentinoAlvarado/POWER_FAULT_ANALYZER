@@ -403,3 +403,18 @@ def test_discover_latest_release_explains_api_rate_limit_when_pages_is_unavailab
             manifest_url=manifest_url,
         )
 
+
+def test_portable_updater_leaves_install_directory_before_replacement():
+    repository_root = Path(__file__).resolve().parents[4]
+    updater_script = repository_root / "scripts" / "Update-PFA-Portable.ps1"
+    content = updater_script.read_text(encoding="utf-8")
+
+    change_location = "Set-Location -LiteralPath $parent -ErrorAction Stop"
+    change_process_directory = "[System.Environment]::CurrentDirectory = $parent"
+    move_installation = (
+        "Move-Item -LiteralPath $install -Destination $backup -ErrorAction Stop"
+    )
+
+    assert content.index(change_location) < content.index(move_installation)
+    assert content.index(change_process_directory) < content.index(move_installation)
+

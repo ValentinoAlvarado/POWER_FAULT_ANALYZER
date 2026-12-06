@@ -238,6 +238,12 @@ try {
     $newVersion = [string]$metadata.version
     $newCommit = [string]$metadata.git_commit
 
+    # Legacy PFA b2 launches PowerShell with its working directory inside $install.
+    # Windows PowerShell cannot move the directory that is its current location.
+    # Move both the provider location and the process current directory to the parent
+    # before swapping the application directory.
+    Set-Location -LiteralPath $parent -ErrorAction Stop
+    [System.Environment]::CurrentDirectory = $parent
     Move-Item -LiteralPath $install -Destination $backup -ErrorAction Stop
     $backupMoved = $true
 

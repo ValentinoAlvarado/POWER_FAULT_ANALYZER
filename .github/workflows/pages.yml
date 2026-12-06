@@ -7,6 +7,8 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -30,16 +32,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
         run: |
           python - <<'PY'
           import json
           import os
           import re
+          import time
           from datetime import datetime, timezone
           from urllib.request import Request, urlopen
 
           repository = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
+          expected_tag = None
+          if os.environ.get("GITHUB_EVENT_NAME") == "release":
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_stream:
+                  event_payload = json.load(event_stream)
+              expected_tag = event_payload.get("release", {}).get("tag_name")
           required_assets = {
               "PFA-Setup-x64.exe",
               "PFA-Windows-x64.zip",
@@ -59,45 +69,64 @@ jobs:
                   "User-Agent": "POWER-FAULT-ANALYZER-release-manifest",
               },
           )
-          with urlopen(request, timeout=30) as response:
-              api_releases = json.loads(response.read().decode("utf-8"))
-
           releases = []
-          for release in api_releases:
-              if release.get("draft"):
-                  continue
-              assets = [
-                  {
-                      "id": asset.get("id"),
-                      "name": asset.get("name"),
-                      "browser_download_url": asset.get("browser_download_url"),
-                      "digest": asset.get("digest"),
-                  }
-                  for asset in release.get("assets", [])
-              ]
-              asset_names = {asset["name"] for asset in assets}
-              if not required_assets.issubset(asset_names):
-                  continue
-              for asset in assets:
-                  if asset["name"] in required_assets:
-                      if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", asset["digest"] or ""):
-                          raise RuntimeError(
-                              f"Release asset {asset['name']} has no valid SHA-256 digest."
-                          )
-                      if not asset["browser_download_url"]:
-                          raise RuntimeError(
-                              f"Release asset {asset['name']} has no download URL."
-                          )
-              releases.append({
-                  "tag_name": release["tag_name"],
-                  "name": release.get("name") or release["tag_name"],
-                  "draft": False,
-                  "prerelease": bool(release.get("prerelease")),
-                  "html_url": release.get("html_url") or "",
-                  "published_at": release.get("published_at") or "",
-                  "body": release.get("body") or "",
-                  "assets": assets,
-              })
+          for attempt in range(30):
+              with urlopen(request, timeout=30) as response:
+                  api_releases = json.loads(response.read().decode("utf-8"))
+
+              releases = []
+              for release in api_releases:
+                  if release.get("draft"):
+                      continue
+                  assets = [
+                      {
+                          "id": asset.get("id"),
+                          "name": asset.get("name"),
+                          "browser_download_url": asset.get("browser_download_url"),
+                          "digest": asset.get("digest"),
+                      }
+                      for asset in release.get("assets", [])
+                  ]
+                  asset_names = {asset["name"] for asset in assets}
+                  if not required_assets.issubset(asset_names):
+                      continue
+                  for asset in assets:
+                      if asset["name"] in required_assets:
+                          if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", asset["digest"] or ""):
+                              raise RuntimeError(
+                                  f"Release asset {asset['name']} has no valid SHA-256 digest."
+                              )
+                          if not asset["browser_download_url"]:
+                              raise RuntimeError(
+                                  f"Release asset {asset['name']} has no download URL."
+                              )
+                  releases.append({
+                      "tag_name": release["tag_name"],
+                      "name": release.get("name") or release["tag_name"],
+                      "draft": False,
+                      "prerelease": bool(release.get("prerelease")),
+                      "html_url": release.get("html_url") or "",
+                      "published_at": release.get("published_at") or "",
+                      "body": release.get("body") or "",
+                      "assets": assets,
+                  })
+
+              expected_release_ready = (
+                  expected_tag is None
+                  or any(release["tag_name"] == expected_tag for release in releases)
+              )
+              if expected_release_ready:
+                  break
+              if attempt < 29:
+                  print(
+                      f"Release {expected_tag} does not have all eight verified assets yet; "
+                      f"retrying metadata query ({attempt + 1}/30)."
+                  )
+                  time.sleep(10)
+          else:
+              raise RuntimeError(
+                  f"Timed out waiting for all verified assets for release {expected_tag}."
+              )
 
           if not releases:
               raise RuntimeError("No complete published Windows release is available.")

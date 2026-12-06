@@ -345,6 +345,12 @@ finally {
     Remove-Item Function:\global:Move-Item -ErrorAction SilentlyContinue
     Remove-Variable PFA_UpdaterMoveCallCount -Scope Global -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\POWER_FAULT_ANALYZER' -Recurse -Force -ErrorAction SilentlyContinue
+    # The updater intentionally changes the PowerShell process working directory
+    # before moving an install tree. This acceptance harness invokes it in-process,
+    # so leave the isolated temporary tree before removing that tree.
+    $safeWorkingDirectory = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+    Set-Location -LiteralPath $safeWorkingDirectory -ErrorAction Stop
+    [System.Environment]::CurrentDirectory = $safeWorkingDirectory
     if (Test-Path -LiteralPath $testRoot) {
         Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
